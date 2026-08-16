@@ -21,7 +21,7 @@ namespace can_frame_generator
     can_frame generate_velocity()
     {
         can_interface::DBC dbc;
-        auto frame_opt = dbc.create_frame_by_signal_name("Vehicle_speed", 80.0);
+        auto frame_opt = dbc.create_frame_by_signal_name("EPS_command", 90.0);
         if (frame_opt) {
             return *frame_opt;
         } else {

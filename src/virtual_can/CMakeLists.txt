@@ -9,6 +9,7 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(can_interface REQUIRED)
+find_package(Threads REQUIRED)
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
@@ -24,6 +25,7 @@ endif()
 
 add_executable(virtual_can_sender src/virtual_can_sender.cpp)
 ament_target_dependencies(virtual_can_sender std_msgs can_interface)
+target_link_libraries(virtual_can_sender Threads::Threads)
 
 target_include_directories(virtual_can_sender PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

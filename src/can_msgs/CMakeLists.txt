@@ -13,6 +13,8 @@ find_package(rosidl_default_generators REQUIRED)
 # Generate messages
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msgs/Frame.msg"
+  "msgs/ParsedMessage.msg"
+  "msgs/Signal.msg"
   DEPENDENCIES std_msgs
 )
 

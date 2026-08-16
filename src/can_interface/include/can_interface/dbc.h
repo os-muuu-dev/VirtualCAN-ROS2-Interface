@@ -1,69 +1,86 @@
 #ifndef CAN_INTERFACE_DBC_HPP
 #define CAN_INTERFACE_DBC_HPP
 
-#include <string>
-#include <map>
-#include <vector>
-#include <fstream>
-#include <sstream>
-#include <stdexcept>
-#include <algorithm>
-#include <iostream>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <iostream>
+#include <map>
 #include <optional>
+#include <string>
+#include <vector>
 #include <linux/can.h>
+
+#include "can_interface/dbc_loader.h"
+#include "can_interface/dbc_types.h"
 
 namespace can_interface
 {
 
-// 신호 정보 구조체
-struct SignalInfo
-{
-    std::string name;
-    int start_bit;
-    int length;
-    std::string byte_order;
-    bool is_signed;
-    double factor;
-    double offset;
-    std::string unit;
-};
+/// @brief 기존 코드 호환용 별칭
+using SignalInfo = SignalDef;
 
+/// @brief DBC 파일을 로드해 신호를 인코딩/디코딩한다.
+///
+/// 비트 배치 규칙은 can_parser 의 CanDecoder 와 동일하다.
+///  - Little Endian : start_bit 은 LSB 위치, 8바이트를 LE 64비트로 보고 시프트
+///  - Big Endian    : start_bit 은 MSB 위치, Motorola 순서로 비트를 수집
 class DBC
 {
 public:
-    DBC(const std::string& csv_path = "/home/sportage_ws/dbc/Sportage_CAN_ver01.csv")
-        : csv_path_(csv_path)
+    /// @param dbc_path DBC 파일 경로.
+    ///        비우면 환경변수 CAN_DBC_PATH, 그것도 없으면 dbc/Sportage_CAN_ver01.dbc
+    explicit DBC(const std::string& dbc_path = "")
     {
-        init();
-    }
-
-    ~DBC()
-    {
-    }
-
-    void init()
-    {
-        load_csv();
-    }
-
-    // 특정 CAN ID의 신호 목록 가져오기
-    std::vector<SignalInfo> get_signals(uint32_t msg_id) const
-    {
-        auto it = signal_map_.find(msg_id);
-        if (it != signal_map_.end()) {
-            return it->second;
+        std::string path = dbc_path;
+        if (path.empty()) {
+            const char* env = std::getenv("CAN_DBC_PATH");
+            path = env ? env : "dbc/Sportage_CAN_ver01.dbc";
         }
-        return std::vector<SignalInfo>();
+        network_ = DbcLoader::load(path);
     }
 
-    // 신호 이름으로 Message ID 찾기
+    const std::string& path() const { return network_->dbc_path; }
+
+    size_t message_count() const { return network_->messages.size(); }
+
+    // ── 조회 ────────────────────────────────────────────────────
+
+    /// @brief DBC 에 정의된 전체 Message ID 목록 (오름차순)
+    std::vector<uint32_t> message_ids() const
+    {
+        std::vector<uint32_t> ids;
+        ids.reserve(network_->messages.size());
+        for (const auto& [id, msg] : network_->messages) {
+            (void)msg;
+            ids.push_back(static_cast<uint32_t>(id));
+        }
+        return ids;
+    }
+
+    /// @brief Message ID 에 해당하는 DBC 상의 메시지 이름. 없으면 빈 문자열
+    std::string message_name(uint32_t msg_id) const
+    {
+        auto it = network_->messages.find(msg_id);
+        return (it != network_->messages.end()) ? it->second.name : std::string();
+    }
+
+    std::vector<SignalDef> get_signals(uint32_t msg_id) const
+    {
+        auto it = network_->messages.find(msg_id);
+        if (it != network_->messages.end()) {
+            return it->second.signals;
+        }
+        return {};
+    }
+
+    /// @brief 신호 이름으로 소속 Message ID 찾기
     bool find_message_id_by_signal(const std::string& signal_name, uint32_t& msg_id) const
     {
-        for (const auto& [id, signals] : signal_map_) {
-            for (const auto& signal : signals) {
+        for (const auto& [id, msg] : network_->messages) {
+            for (const auto& signal : msg.signals) {
                 if (signal.name == signal_name) {
-                    msg_id = id;
+                    msg_id = static_cast<uint32_t>(id);
                     return true;
                 }
             }
@@ -71,11 +88,11 @@ public:
         return false;
     }
 
-    // 신호 이름으로 SignalInfo 가져오기
-    bool get_signal_info(const std::string& signal_name, SignalInfo& info) const
+    bool get_signal_info(const std::string& signal_name, SignalDef& info) const
     {
-        for (const auto& [id, signals] : signal_map_) {
-            for (const auto& signal : signals) {
+        for (const auto& [id, msg] : network_->messages) {
+            (void)id;
+            for (const auto& signal : msg.signals) {
                 if (signal.name == signal_name) {
                     info = signal;
                     return true;
@@ -85,47 +102,24 @@ public:
         return false;
     }
 
-    // CAN Frame에서 특정 신호 추출 (디코딩)
-    double extract_signal(const struct can_frame& frame, const SignalInfo& signal_info) const
+    // ── 디코딩 ──────────────────────────────────────────────────
+
+    double extract_signal(const struct can_frame& frame, const SignalDef& sig) const
     {
-        // 8바이트 데이터를 uint64_t로 변환
-        uint64_t data = 0;
-        
-        if (signal_info.byte_order == "little_endian") {
-            // Little Endian
-            for (int i = 0; i < 8; i++) {
-                data |= ((uint64_t)frame.data[i]) << (i * 8);
-            }
-        } else {
-            // Big Endian
-            for (int i = 0; i < 8; i++) {
-                data |= ((uint64_t)frame.data[i]) << ((7 - i) * 8);
-            }
-        }
+        uint8_t buf[8] = {0};
+        const size_t copy_len = (frame.can_dlc < 8) ? frame.can_dlc : 8;
+        std::memcpy(buf, frame.data, copy_len);
 
-        // 비트 마스킹으로 신호 추출
-        uint64_t mask = (1ULL << signal_info.length) - 1;
-        uint64_t raw = (data >> signal_info.start_bit) & mask;
-
-        // Signed 처리
-        int64_t signed_raw = raw;
-        if (signal_info.is_signed && (raw & (1ULL << (signal_info.length - 1)))) {
-            signed_raw = raw - (1LL << signal_info.length);
-        }
-
-        // Factor와 Offset 적용
-        return (signed_raw * signal_info.factor) + signal_info.offset;
+        const uint64_t raw = sig.is_big_endian ? read_bits_be(buf, sig)
+                                               : read_bits_le(buf, sig);
+        return to_physical(raw, sig);
     }
 
-    // 특정 신호 이름으로 값 추출
-    bool extract_signal_by_name(const struct can_frame& frame, 
-                                const std::string& signal_name, 
+    bool extract_signal_by_name(const struct can_frame& frame,
+                                const std::string& signal_name,
                                 double& value) const
     {
-        uint32_t msg_id = frame.can_id;
-        auto signals = get_signals(msg_id);
-        
-        for (const auto& signal : signals) {
+        for (const auto& signal : get_signals(frame.can_id)) {
             if (signal.name == signal_name) {
                 value = extract_signal(frame, signal);
                 return true;
@@ -134,278 +128,220 @@ public:
         return false;
     }
 
-    // 모든 신호 추출
     std::map<std::string, double> extract_all_signals(const struct can_frame& frame) const
     {
         std::map<std::string, double> results;
-        uint32_t msg_id = frame.can_id;
-        auto signals = get_signals(msg_id);
-        
-        for (const auto& signal : signals) {
+        for (const auto& signal : get_signals(frame.can_id)) {
             results[signal.name] = extract_signal(frame, signal);
         }
         return results;
     }
 
-    // Message ID와 신호 값들로 Frame 생성
-    std::optional<struct can_frame> create_frame(uint32_t msg_id,
-                                                  const std::map<std::string, double>& signal_values) const
+    // ── 인코딩 ──────────────────────────────────────────────────
+
+    /// @brief Message ID 와 신호 값들로 프레임 생성
+    /// @return 해당 ID 가 없거나, 값 중 하나가 그 메시지 소속이 아니면 nullopt
+    std::optional<struct can_frame> create_frame(
+        uint32_t msg_id,
+        const std::map<std::string, double>& signal_values) const
     {
-        // 1. Message ID로 신호 목록 가져오기
-        auto signals = get_signals(msg_id);
-        if (signals.empty()) {
-            return std::nullopt;  // 해당 Message ID가 없음
+        auto it = network_->messages.find(msg_id);
+        if (it == network_->messages.end()) {
+            return std::nullopt;
         }
+        const auto& msg = it->second;
 
-        // 2. CAN Frame 초기화
         struct can_frame frame;
-        std::memset(&frame, 0, sizeof(struct can_frame));
+        std::memset(&frame, 0, sizeof(frame));
         frame.can_id = msg_id;
-        frame.can_dlc = 8;
+        frame.can_dlc = static_cast<uint8_t>((msg.dlc > 8) ? 8 : msg.dlc);
 
-        // 3. 각 신호를 인코딩
-        for (const auto& [signal_name, value] : signal_values) {
-            // 해당 Message ID에 속한 신호인지 확인
-            bool found = false;
-            for (const auto& signal : signals) {
-                if (signal.name == signal_name) {
-                    encode_signal(frame, signal, value);
-                    found = true;
+        for (const auto& [name, value] : signal_values) {
+            const SignalDef* target = nullptr;
+            for (const auto& signal : msg.signals) {
+                if (signal.name == name) {
+                    target = &signal;
                     break;
                 }
             }
-            if (!found) {
-                // 신호가 해당 Message에 속하지 않음
-                return std::nullopt;
+            if (!target) {
+                return std::nullopt;  // 이 메시지 소속이 아닌 신호
             }
+            encode_signal(frame, *target, value);
         }
 
         return frame;
     }
 
-    // 신호 이름만으로 Frame 생성 (Message ID 자동)
-    std::optional<struct can_frame> create_frame_by_signal_name(const std::string& signal_name,
-                                                                 double value) const
+    /// @brief 신호 이름만으로 프레임 생성 (Message ID 자동 탐색)
+    std::optional<struct can_frame> create_frame_by_signal_name(
+        const std::string& signal_name, double value) const
     {
-        // 1. 신호 이름으로 Message ID 찾기
         uint32_t msg_id;
         if (!find_message_id_by_signal(signal_name, msg_id)) {
-            return std::nullopt;  // 신호를 찾을 수 없음
+            return std::nullopt;
         }
-
-        // 2. 해당 Message ID로 Frame 생성
-        std::map<std::string, double> signal_values;
-        signal_values[signal_name] = value;
-        return create_frame(msg_id, signal_values);
+        return create_frame(msg_id, {{signal_name, value}});
     }
 
-    // 여러 신호 이름으로 Frame 생성 (자동 그룹핑)
+    /// @brief 여러 신호를 Message ID 별로 자동 그룹핑해 프레임 생성
+    /// @note DBC 에 없는 신호 이름은 조용히 건너뛴다
     std::vector<struct can_frame> create_frames_by_signal_names(
         const std::map<std::string, double>& signal_values) const
     {
-        // Message ID별로 신호 그룹핑
-        std::map<uint32_t, std::map<std::string, double>> grouped_signals;
-
-        for (const auto& [signal_name, value] : signal_values) {
+        std::map<uint32_t, std::map<std::string, double>> grouped;
+        for (const auto& [name, value] : signal_values) {
             uint32_t msg_id;
-            if (find_message_id_by_signal(signal_name, msg_id)) {
-                grouped_signals[msg_id][signal_name] = value;
+            if (find_message_id_by_signal(name, msg_id)) {
+                grouped[msg_id][name] = value;
             }
         }
 
-        // 각 Message ID별로 Frame 생성
         std::vector<struct can_frame> frames;
-        for (const auto& [msg_id, signals] : grouped_signals) {
-            auto frame_opt = create_frame(msg_id, signals);
-            if (frame_opt) {
-                frames.push_back(*frame_opt);
+        for (const auto& [msg_id, values] : grouped) {
+            if (auto frame = create_frame(msg_id, values)) {
+                frames.push_back(*frame);
             }
         }
-
         return frames;
     }
 
-    // 신호 정보 출력 (디버깅용)
+    // ── 출력 ────────────────────────────────────────────────────
+
     void print_signal_info(const std::string& signal_name) const
     {
+        SignalDef info;
         uint32_t msg_id;
-        if (find_message_id_by_signal(signal_name, msg_id)) {
-            auto signals = get_signals(msg_id);
-            for (const auto& signal : signals) {
-                if (signal.name == signal_name) {
-                    std::cout << "Signal Name: " << signal.name << std::endl;
-                    std::cout << "Message ID: 0x" << std::hex << msg_id << std::dec << std::endl;
-                    std::cout << "Start Bit: " << signal.start_bit << std::endl;
-                    std::cout << "Length: " << signal.length << std::endl;
-                    std::cout << "Factor: " << signal.factor << std::endl;
-                    std::cout << "Offset: " << signal.offset << std::endl;
-                    std::cout << "Unit: " << signal.unit << std::endl;
-                    return;
-                }
-            }
+        if (!get_signal_info(signal_name, info) ||
+            !find_message_id_by_signal(signal_name, msg_id)) {
+            std::cout << "Signal not found: " << signal_name << std::endl;
+            return;
         }
-        std::cout << "Signal not found: " << signal_name << std::endl;
+        std::cout << "Signal Name: " << info.name << "\n"
+                  << "Message ID: 0x" << std::hex << msg_id << std::dec << "\n"
+                  << "Start Bit: " << info.start_bit << "\n"
+                  << "Length: " << info.length << "\n"
+                  << "Byte Order: " << (info.is_big_endian ? "big_endian" : "little_endian") << "\n"
+                  << "Signed: " << (info.is_signed ? "true" : "false") << "\n"
+                  << "Factor: " << info.factor << "\n"
+                  << "Offset: " << info.offset << "\n"
+                  << "Range: [" << info.minimum << ", " << info.maximum << "]\n"
+                  << "Unit: " << info.unit << std::endl;
     }
 
-    // 로드된 신호 정보 출력
     void print_signal_map() const
     {
-        for (const auto& [msg_id, signals] : signal_map_) {
-            std::cout << "Message ID: 0x" << std::hex << msg_id << std::dec << std::endl;
-            for (const auto& signal : signals) {
-                std::cout << "  Signal: " << signal.name 
-                          << ", Start: " << signal.start_bit
-                          << ", Length: " << signal.length
-                          << ", Factor: " << signal.factor
-                          << ", Offset: " << signal.offset
-                          << ", Unit: " << signal.unit << std::endl;
+        for (const auto& [msg_id, msg] : network_->messages) {
+            std::cout << "Message 0x" << std::hex << msg_id << std::dec
+                      << " " << msg.name << " (dlc " << msg.dlc << ")" << std::endl;
+            for (const auto& signal : msg.signals) {
+                std::cout << "  " << signal.name
+                          << "  [" << signal.minimum << " ~ " << signal.maximum << "]"
+                          << " " << signal.unit
+                          << "  start=" << signal.start_bit
+                          << " len=" << signal.length
+                          << " " << (signal.is_big_endian ? "BE" : "LE")
+                          << (signal.is_signed ? " signed" : "")
+                          << std::endl;
             }
         }
     }
 
 private:
-    std::string csv_path_;
-    std::map<uint32_t, std::vector<SignalInfo>> signal_map_;
+    std::unique_ptr<DbcNetwork> network_;
 
-    // CSV 파일 로드
-    void load_csv()
+    static uint64_t mask_of(uint32_t length)
     {
-        std::ifstream file(csv_path_);
-        if (!file.is_open()) {
-            throw std::runtime_error("CSV 파일을 열 수 없습니다: " + csv_path_);
-        }
-
-        std::string line;
-        bool is_header = true;
-
-        while (std::getline(file, line)) {
-            // 헤더 스킵
-            if (is_header) {
-                is_header = false;
-                continue;
-            }
-
-            // 빈 줄 스킵
-            if (line.empty()) {
-                continue;
-            }
-
-            // CSV 파싱
-            std::vector<std::string> tokens = parse_csv_line(line);
-
-            if (tokens.size() < 13) {
-                continue;  // 필드가 부족하면 스킵
-            }
-
-            try {
-                // CSV 포맷: Message Name, Message ID, Message Length, Signal Name, Start Bit, Signal Length,
-                //           Byte Order, Signed, Factor, Offset, Minimum, Maximum, Unit, ...
-
-                // Message ID 파싱 (16진수) - tokens[1]
-                uint32_t msg_id = std::stoul(tokens[1], nullptr, 16);
-
-                // SignalInfo 생성
-                SignalInfo signal;
-                signal.name = tokens[3];  // Signal Name
-                signal.start_bit = std::stoi(tokens[4]);  // Start Bit
-                signal.length = std::stoi(tokens[5]);  // Signal Length
-                signal.byte_order = tokens[6];  // Byte Order
-                signal.is_signed = (to_lower(tokens[7]) == "true");  // Signed
-                signal.factor = std::stod(tokens[8]);  // Factor
-                signal.offset = std::stod(tokens[9]);  // Offset
-                signal.unit = tokens[12];  // Unit
-
-                // signal_map_에 추가
-                signal_map_[msg_id].push_back(signal);
-
-            } catch (const std::exception& e) {
-                // 파싱 에러 무시하고 다음 줄로
-                continue;
-            }
-        }
-
-        file.close();
+        return (length < 64) ? ((1ULL << length) - 1) : ~0ULL;
     }
 
-    // 신호를 CAN Frame에 인코딩
-    void encode_signal(struct can_frame& frame, 
-                      const SignalInfo& signal_info, 
-                      double value) const
+    static double to_physical(uint64_t raw, const SignalDef& sig)
     {
-        // Factor와 Offset 역적용
-        int64_t raw = (int64_t)((value - signal_info.offset) / signal_info.factor);
-
-        // Unsigned로 변환 (음수 처리)
-        uint64_t unsigned_raw;
-        if (signal_info.is_signed && raw < 0) {
-            unsigned_raw = (1LL << signal_info.length) + raw;
+        double value;
+        if (sig.is_signed && sig.length < 64 && (raw & (1ULL << (sig.length - 1)))) {
+            value = -static_cast<double>((1ULL << sig.length) - raw);
         } else {
-            unsigned_raw = raw;
+            value = static_cast<double>(raw);
         }
+        return value * sig.factor + sig.offset;
+    }
 
-        // 비트 마스크 적용 (범위 제한)
-        uint64_t mask = (1ULL << signal_info.length) - 1;
-        unsigned_raw &= mask;
+    static uint64_t to_raw(double value, const SignalDef& sig)
+    {
+        const int64_t scaled = static_cast<int64_t>(
+            std::llround((value - sig.offset) / sig.factor));
 
-        // 시작 비트 위치로 시프트
-        uint64_t shifted_data = unsigned_raw << signal_info.start_bit;
-
-        // Byte Order에 따라 프레임 데이터에 쓰기
-        if (signal_info.byte_order == "little_endian") {
-            // Little Endian
-            for (int i = 0; i < 8; i++) {
-                frame.data[i] |= (shifted_data >> (i * 8)) & 0xFF;
-            }
+        uint64_t raw;
+        if (sig.is_signed && scaled < 0) {
+            raw = static_cast<uint64_t>((1LL << sig.length) + scaled);
         } else {
-            // Big Endian
-            for (int i = 0; i < 8; i++) {
-                frame.data[i] |= (shifted_data >> ((7 - i) * 8)) & 0xFF;
+            raw = static_cast<uint64_t>(scaled);
+        }
+        return raw & mask_of(sig.length);
+    }
+
+    // Little Endian: start_bit 은 LSB 위치
+    static uint64_t read_bits_le(const uint8_t* data, const SignalDef& sig)
+    {
+        uint64_t raw64 = 0;
+        for (int i = 0; i < 8; ++i) {
+            raw64 |= static_cast<uint64_t>(data[i]) << (8 * i);
+        }
+        return (raw64 >> sig.start_bit) & mask_of(sig.length);
+    }
+
+    // Big Endian(Motorola): start_bit 은 MSB 위치
+    static uint64_t read_bits_be(const uint8_t* data, const SignalDef& sig)
+    {
+        uint64_t raw = 0;
+        uint32_t collected = 0;
+        uint32_t byte_idx = sig.start_bit / 8;
+        int32_t  bit_idx  = static_cast<int32_t>(sig.start_bit % 8);
+
+        while (collected < sig.length && byte_idx < 8) {
+            raw = (raw << 1) | ((data[byte_idx] >> bit_idx) & 0x01);
+            ++collected;
+            if (--bit_idx < 0) {
+                bit_idx = 7;
+                ++byte_idx;
             }
         }
+        return raw;
     }
 
-    // CSV 한 줄 파싱 (쉼표로 구분, 따옴표 처리)
-    std::vector<std::string> parse_csv_line(const std::string& line) const
+    /// @brief read_bits_* 의 역연산. 해당 비트 자리만 덮어쓴다.
+    static void encode_signal(struct can_frame& frame, const SignalDef& sig, double value)
     {
-        std::vector<std::string> tokens;
-        std::string token;
-        bool in_quotes = false;
+        const uint64_t raw = to_raw(value, sig);
 
-        for (char c : line) {
-            if (c == '"') {
-                in_quotes = !in_quotes;
-            } else if (c == ',' && !in_quotes) {
-                tokens.push_back(trim(token));
-                token.clear();
-            } else {
-                token += c;
+        if (!sig.is_big_endian) {
+            uint64_t raw64 = 0;
+            for (int i = 0; i < 8; ++i) {
+                raw64 |= static_cast<uint64_t>(frame.data[i]) << (8 * i);
+            }
+            raw64 &= ~(mask_of(sig.length) << sig.start_bit);
+            raw64 |= (raw & mask_of(sig.length)) << sig.start_bit;
+            for (int i = 0; i < 8; ++i) {
+                frame.data[i] = static_cast<uint8_t>((raw64 >> (8 * i)) & 0xFF);
+            }
+            return;
+        }
+
+        uint32_t byte_idx = sig.start_bit / 8;
+        int32_t  bit_idx  = static_cast<int32_t>(sig.start_bit % 8);
+
+        for (uint32_t i = 0; i < sig.length && byte_idx < 8; ++i) {
+            const uint8_t bit = (raw >> (sig.length - 1 - i)) & 0x01;
+            frame.data[byte_idx] &= static_cast<uint8_t>(~(1u << bit_idx));
+            frame.data[byte_idx] |= static_cast<uint8_t>(bit << bit_idx);
+            if (--bit_idx < 0) {
+                bit_idx = 7;
+                ++byte_idx;
             }
         }
-        tokens.push_back(trim(token));
-
-        return tokens;
-    }
-
-    // 문자열 앞뒤 공백 제거
-    std::string trim(const std::string& str) const
-    {
-        size_t first = str.find_first_not_of(" \t\r\n");
-        if (first == std::string::npos) {
-            return "";
-        }
-        size_t last = str.find_last_not_of(" \t\r\n");
-        return str.substr(first, (last - first + 1));
-    }
-
-    // 소문자 변환
-    std::string to_lower(const std::string& str) const
-    {
-        std::string result = str;
-        std::transform(result.begin(), result.end(), result.begin(), ::tolower);
-        return result;
     }
 };
 
-}
+}  // namespace can_interface
 
 #endif
